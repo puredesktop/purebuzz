@@ -17,7 +17,12 @@ import { PALETTE_DARK, PALETTE_LIGHT } from './palette.generated'
  */
 
 const NEUTRAL_LIGHT = `--n-ground: #eef0f2; --n-panel: #f6f7f8; --n-sheet: #ffffff; --n-hover: #eef0f2; --n-selected: #e6e8eb; --n-line: #c8ccd2; --n-fence: #e2e5e8; --n-strong: #8d939b; --n-ink: #14171a; --n-soft: #474c54; --n-faint: #666c75; --n-disabled: #8d939b; --n-text-selection: #d3d7dc; --n-btn-line: #c3c8cf; --n-btn-foot: #a7adb5; --n-zebra: rgb(0 0 0 / 0.025);`
-const NEUTRAL_DARK = `--n-ground: #141414; --n-panel: #212121; --n-sheet: #1c1c1c; --n-hover: #262626; --n-selected: #303030; --n-line: #3a3a3a; --n-fence: #2b2b2b; --n-strong: #6e6e6e; --n-ink: #ededed; --n-soft: #c2c2c2; --n-faint: #9c9c9c; --n-disabled: #7d7d7d; --n-text-selection: #4a4a4a; --n-btn-line: #3a3a3a; --n-btn-foot: #5a5a5a; --n-zebra: rgb(255 255 255 / 0.03);`
+/** PureDesktop's warm Sepia surface palette: the same roles on paper instead of grey. */
+const NEUTRAL_SEPIA = `--n-ground: var(--platform-colors-bg, #f4ecd8); --n-panel: var(--platform-colors-surface-subtle, #f7f0e1); --n-sheet: var(--platform-colors-surface, #fcf8ef); --n-hover: var(--platform-colors-surface-hover, #f1e8d4); --n-selected: var(--platform-colors-surface-selected, #eadfc6); --n-line: var(--platform-colors-border, #d9cbaf); --n-fence: var(--platform-colors-divider, #e8dcc4); --n-strong: #a8977a; --n-ink: var(--platform-colors-text, #33260f); --n-soft: var(--platform-colors-text-secondary, #5a4a30); --n-faint: var(--platform-colors-text-muted, #7a6a4f); --n-disabled: #a8977a; --n-text-selection: #e6d6b0; --n-btn-line: #d2c3a5; --n-btn-foot: #b9a888; --n-zebra: rgb(90 60 20 / 0.035);`
+const SEPIA = `:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']), :root[data-theme='sepia']:not([data-platform-theme='dark'])`
+const SEPIA_ROOM = `:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room], :root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room]`
+
+const NEUTRAL_DARK =`--n-ground: #141414; --n-panel: #212121; --n-sheet: #1c1c1c; --n-hover: #262626; --n-selected: #303030; --n-line: #3a3a3a; --n-fence: #2b2b2b; --n-strong: #6e6e6e; --n-ink: #ededed; --n-soft: #c2c2c2; --n-faint: #9c9c9c; --n-disabled: #7d7d7d; --n-text-selection: #4a4a4a; --n-btn-line: #3a3a3a; --n-btn-foot: #5a5a5a; --n-zebra: rgb(255 255 255 / 0.03);`
 
 /** PureBuzz's colour on everything the frame draws in the app's colour: the wordmark, the desk dot, the main action. */
 const FRAME = `--app-acc: var(--p-text); --app-bg: var(--n-panel); --app-text: var(--p-deep); --app-block: var(--p-deep); --app-primary-fill: var(--p-text); --pure-chrome-accent: var(--p-text); --pure-chrome-on-accent: var(--p-on-text);`
@@ -212,7 +217,47 @@ export const BuzzLook = createGlobalStyle`
     ${FRAME}
   }
   :root:not([data-platform-theme='dark']) { ${PALETTE_LIGHT} ${NEUTRAL_LIGHT} }
+  ${SEPIA} { ${NEUTRAL_SEPIA} }
   :root body { ${ROLES} }
+
+  /* The page never scrolls sideways, and a scrollbar arriving doesn't shift the layout. */
+  html { scrollbar-gutter: stable; }
+  html, body { max-width: 100%; overflow-x: clip; }
+  #root, #root > * { min-width: 0; max-width: 100%; }
+
+  /* Held in a page on Sepia: the compact view reads the warm neutrals, not the light-dark() greys of compact-in-room.css. */
+  ${SEPIA_ROOM} { color-scheme: light; background: var(--n-sheet); color: var(--n-ink); }
+  :root[data-held-in-room][data-platform-surface-palette='sepia']:not([data-platform-theme='dark']),
+  :root[data-held-in-room][data-theme='sepia']:not([data-platform-theme='dark']) { background: var(--n-sheet); }
+  :is(${SEPIA_ROOM}) :is(.buzz-held-facts, .buzz-held ul, .buzz-held li) { border-color: var(--n-line); }
+  :is(${SEPIA_ROOM}) :is(.buzz-held-facts small, .buzz-held h2, .buzz-held-message > div, .buzz-held-note) { color: var(--n-soft); }
+  :is(${SEPIA_ROOM}) .buzz-held-message b { color: var(--n-ink); }
+  :is(${SEPIA_ROOM}) .buzz-held-facts button { border-color: var(--n-btn-line); background: var(--n-sheet); color: var(--n-ink); }
+  :is(${SEPIA_ROOM}) :is(.buzz-held-facts button, .buzz-held-row):hover { background: var(--n-hover); }
+
+  /* Touch and narrow widths: every control is at least 44px to press, and fields don't zoom on focus. */
+  @media (pointer: coarse), (max-width: 768px) {
+    :root:root body :is(button, [role='button'], [role='tab'], [role='menuitem'], select, [data-chrome='row'], [data-chrome='list-row'], [data-chrome='toolbar-control']):not([data-editor-toolbar] *) {
+      min-height: 44px;
+    }
+    :root:root body button[class*='Button__StyledButton-']:not([data-purebuzz-flat], [data-editor-toolbar] *),
+    :root:root body :is([class*='DocumentSwitcher__SecondaryButton-'], [class*='DocumentSwitcher__PrimaryButton-']) {
+      height: auto;
+      min-height: 44px;
+    }
+    :root:root body :is(input:not([type='checkbox'], [type='radio'], [type='range']), textarea, select) {
+      min-height: 44px;
+      font-size: 16px;
+    }
+    :root:root body [data-compact-room] .buzz-held-facts button { height: auto; min-height: 44px; }
+    :root:root body [data-compact-room] .buzz-held-row { min-height: 44px; align-items: center; }
+  }
+
+  @media (max-width: 768px) {
+    :root:root body :is([data-chrome='toolbar'], [role='toolbar'], [class*='PanelToolbarHeader__StyledRow-']) { flex-wrap: wrap; row-gap: 4px; }
+    :root:root body pre { max-width: 100%; overflow-x: auto; }
+    :root:root body :is(img, video) { max-width: 100%; }
+  }
   /* The frame again: the platform names this app's colour on [data-app] too. */
   :root [data-app] { ${FRAME} }
 

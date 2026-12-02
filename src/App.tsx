@@ -53,6 +53,13 @@ const Layout = styled.div`
   color: ${theme.ink};
   background: ${theme.white};
   -webkit-font-smoothing: antialiased;
+
+  /* Narrow: the sidebar stacks above the conversation instead of pushing it off the side. */
+  @media (max-width: 768px) {
+    flex-direction: column;
+    overflow-x: clip;
+    overflow-y: auto;
+  }
 `
 
 /* max-width matters: a flex child's automatic minimum size tracks its
@@ -60,6 +67,16 @@ const Layout = styled.div`
    whole pane without it. */
 const Sidebar = styled.aside.attrs(chrome('sidebar'))`
   max-width: ${theme.sidebarWidth};
+
+  @media (max-width: 768px) {
+    width: 100%;
+    max-width: 100%;
+    max-height: 42vh;
+    flex: 0 0 auto;
+    overflow-y: auto;
+    border-right: 0 !important;
+    border-bottom: 1px solid ${theme.border};
+  }
 `
 
 const SideTop = styled.div`
@@ -339,6 +356,12 @@ const Main = styled.section`
   min-width: ${theme.mainMinWidth};
   min-height: 0;
   background: ${theme.white};
+
+  @media (max-width: 768px) {
+    min-width: 0;
+    width: 100%;
+    min-height: 58vh;
+  }
 `
 
 /*
@@ -352,6 +375,10 @@ const ChannelHeader = styled.header`
   gap: 8px;
   padding: 8px 18px 10px;
   border-bottom: 1px solid ${theme.border};
+
+  @media (max-width: 768px) {
+    padding: 8px 12px 10px;
+  }
 `
 
 const PrivateChip = styled.span`
@@ -423,6 +450,11 @@ const HeaderTop = styled.div`
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+
+  @media (max-width: 768px) {
+    flex-wrap: wrap;
+  }
 `
 
 const ChannelTitle = styled.h2`
