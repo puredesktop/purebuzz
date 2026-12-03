@@ -747,6 +747,7 @@ export function SocialApprovalModal({
             }
             onClick={handleApproveClick}
             data-approval-action="confirm"
+            data-release="approveSocialPost"
           >
             Approve &amp; Queue Post
           </ActionBtn>

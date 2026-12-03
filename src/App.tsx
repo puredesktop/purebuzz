@@ -39,7 +39,8 @@ import { isPersonGesture } from '@purescience/platform-ui/release/gesture'
 import { SocialStudio } from './components/SocialStudio'
 import {
   loadSocialQueue,
-  saveSocialQueue,
+  mutatePersistedSocialQueue,
+  SOCIAL_QUEUE_STORAGE_KEY,
   type SocialQueueItem,
 } from './lib/socialQueue'
 
@@ -2046,9 +2047,23 @@ export function App(): ReactElement {
     loadSocialQueue(),
   )
 
+  const handleChangeSocialQueue = (
+    updater: (current: SocialQueueItem[]) => SocialQueueItem[],
+  ): void => {
+    const next = mutatePersistedSocialQueue(updater)
+    setSocialQueue(next)
+  }
+
   useEffect(() => {
-    saveSocialQueue(socialQueue)
-  }, [socialQueue])
+    if (typeof window === 'undefined') return undefined
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key === null || event.key === SOCIAL_QUEUE_STORAGE_KEY) {
+        setSocialQueue(loadSocialQueue())
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
 
   const pendingApprovals = socialQueue.filter(
     item => item.status === 'needs_approval',
@@ -2482,7 +2497,7 @@ export function App(): ReactElement {
         <SocialStudio
           hidden={workspaceView !== 'social-studio'}
           queue={socialQueue}
-          onChangeQueue={setSocialQueue}
+          onChangeQueue={handleChangeSocialQueue}
           displayName={chat.displayName}
           publicKey={chat.publicKey}
           signPublicNote={chat.signPublicNote ?? (() => null)}

@@ -1288,7 +1288,12 @@ export function SocialStudio({
         platform === 'mastodon'
           ? (s: string) => countMastodonChars(s, '').body
           : countGraphemes
-      const trimmed = trimToLimit(analysis.effectiveText, limit, countFn)
+      const trimmed = trimToLimit(
+        analysis.effectiveText,
+        limit,
+        countFn,
+        analysis.maxBytes,
+      )
       updatePlatformSetting(platform, { overrideText: trimmed, autoSplit: false })
       setEditorTab(platform)
       setFeedback({
@@ -1407,6 +1412,7 @@ export function SocialStudio({
       confirmedContent: opts.confirmedContent,
       confirmedIrreversible: opts.confirmedIrreversible,
       isHumanGesture: opts.isHumanGesture,
+      nostrPubkey: publicKey,
     })
     if (!result.ok) {
       return result.reasons?.length
@@ -1431,9 +1437,15 @@ export function SocialStudio({
     const result = dispatchOrExportQueueItem(item, {
       actor: actorName,
       isHumanGesture: isPersonGesture(event),
+      currentNostrPubkey: publicKey,
+      storage: typeof window !== 'undefined' ? window.localStorage : undefined,
       signNostrNote: signPublicNote,
     })
     if (!result.ok) {
+      // Refresh from latest storage without overwriting in case another tab revoked or edited this item.
+      if (typeof window !== 'undefined') {
+        onChangeQueue(latest => latest)
+      }
       setFeedback({ tone: 'err', text: result.error })
       return
     }
@@ -1963,7 +1975,9 @@ export function SocialStudio({
                 </EmptyQueue>
               ) : (
                 bucketItems.map(item => {
-                  const gate = canDispatchOrExport(item)
+                  const gate = canDispatchOrExport(item, {
+                    currentNostrPubkey: publicKey,
+                  })
                   const itemAnalyses = analyzeSelectedPlatforms(
                     item.selectedPlatforms,
                     item.baseText,
@@ -2015,6 +2029,11 @@ export function SocialStudio({
                         {hasBlockers && item.status !== 'published_exported' && (
                           <StatusPill $tone="err">
                             Preflight fixes needed
+                          </StatusPill>
+                        )}
+                        {item.status === 'approved_scheduled' && !gate.allowed && !hasBlockers && (
+                          <StatusPill $tone="err">
+                            {gate.reasons[0] ?? 'Re-approval required'}
                           </StatusPill>
                         )}
                       </ChipRow>
@@ -2103,6 +2122,7 @@ export function SocialStudio({
                               }
                               onClick={event => handleDispatchExport(item, event)}
                               data-queue-action="export-bundle"
+                              data-release="exportSocialPost"
                             >
                               Sign &amp; Export Bundle
                             </StudioBtn>

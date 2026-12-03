@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   analyzeLinkedInFold,
   analyzePlatformPost,
+  BLUESKY_MAX_BYTES,
   countGraphemes,
   countGraphemesFallback,
   countMastodonChars,
+  countUtf8Bytes,
   defaultPlatformSettings,
   extractHashtags,
   extractUrls,
@@ -102,20 +104,91 @@ describe('Automatic thread splitting for Bluesky (300) and Mastodon (500)', () =
     })
   })
 
-  it('safely splits unbreakable CJK and emoji strings on grapheme boundaries', () => {
+  it('safely splits unbreakable CJK and emoji strings respecting both grapheme and UTF-8 byte limits', () => {
     const emojiBlock = '👨‍👩‍👧‍👦'.repeat(320)
-    const parts = splitIntoThread(emojiBlock, { limit: 300, countFn: countGraphemes })
-    expect(parts.length).toBe(2)
+    const parts = splitIntoThread(emojiBlock, {
+      limit: 300,
+      countFn: countGraphemes,
+      maxBytes: BLUESKY_MAX_BYTES,
+    })
+    expect(parts.length).toBeGreaterThanOrEqual(3)
     for (const part of parts) {
       expect(countGraphemes(part)).toBeLessThanOrEqual(300)
+      expect(countUtf8Bytes(part)).toBeLessThanOrEqual(BLUESKY_MAX_BYTES)
     }
 
     const cjk = '研究論文の公開プロセスを透明化するローカルファースト設計。'.repeat(25)
-    const cjkParts = splitIntoThread(cjk, { limit: 300, countFn: countGraphemes })
+    const cjkParts = splitIntoThread(cjk, {
+      limit: 300,
+      countFn: countGraphemes,
+      maxBytes: BLUESKY_MAX_BYTES,
+    })
     expect(cjkParts.length).toBeGreaterThanOrEqual(2)
     for (const part of cjkParts) {
       expect(countGraphemes(part)).toBeLessThanOrEqual(300)
+      expect(countUtf8Bytes(part)).toBeLessThanOrEqual(BLUESKY_MAX_BYTES)
     }
+  })
+
+  it('enforces Bluesky 3,000-byte UTF-8 ceiling even when grapheme count is under 300', () => {
+    const defaults = defaultPlatformSettings()
+    const family121 = '👨‍👩‍👧‍👦'.repeat(121) // 121 graphemes, 3,025 UTF-8 bytes
+    expect(countGraphemes(family121)).toBe(121)
+    expect(countUtf8Bytes(family121)).toBe(3025)
+
+    const unsplit = analyzePlatformPost('bluesky', family121, defaults.bluesky)
+    expect(unsplit.blocking).toBe(true)
+    expect(unsplit.status).toBe('over-limit')
+
+    const split = analyzePlatformPost('bluesky', family121, {
+      ...defaults.bluesky,
+      autoSplit: true,
+    })
+    expect(split.blocking).toBe(false)
+    expect(split.threadParts.length).toBeGreaterThanOrEqual(2)
+    for (const part of split.threadParts) {
+      expect(countGraphemes(part)).toBeLessThanOrEqual(300)
+      expect(countUtf8Bytes(part)).toBeLessThanOrEqual(BLUESKY_MAX_BYTES)
+    }
+  })
+
+  it('does not normalize URLs inside Mastodon Content Warnings', () => {
+    const body = 'a'.repeat(460)
+    const cwUrl = `https://example.org/${'x'.repeat(110)}` // 130 chars
+    expect(cwUrl.length).toBe(130)
+    const counts = countMastodonChars(body, cwUrl)
+    expect(counts.cw).toBe(130)
+    expect(counts.total).toBe(590)
+
+    const defaults = defaultPlatformSettings()
+    const analysis = analyzePlatformPost('mastodon', body, {
+      ...defaults.mastodon,
+      mastodonCw: cwUrl,
+    })
+    expect(analysis.blocking).toBe(true)
+    expect(analysis.count).toBe(590)
+  })
+
+  it('preserves URLs intact during auto-split and blocks approval when a URL cannot fit', () => {
+    const defaults = defaultPlatformSettings()
+    const longCw = 'w'.repeat(480) // leaves only 20 chars, less than 23-char URL
+    const body = 'Read https://example.org/important now'
+    const analysis = analyzePlatformPost('mastodon', body, {
+      ...defaults.mastodon,
+      mastodonCw: longCw,
+      autoSplit: true,
+    })
+    expect(analysis.blocking).toBe(true)
+    expect(analysis.status).toBe('over-limit')
+    expect(analysis.threadParts.some(p => p.includes('https://example.org/important'))).toBe(true)
+  })
+
+  it('does not detach a combining mark from a preceding space during thread splitting', () => {
+    const combiningSpaceWord = `alpha \u0301beta`
+    const text = `${'word '.repeat(60)}${combiningSpaceWord} ${'tail '.repeat(30)}`
+    const parts = splitIntoThread(text, { limit: 300, countFn: countGraphemes })
+    expect(parts.length).toBeGreaterThanOrEqual(2)
+    expect(parts.some(p => p.includes(' \u0301'))).toBe(true)
   })
 
   it('splits Mastodon posts accounting for Content Warning and 23-char URLs', () => {

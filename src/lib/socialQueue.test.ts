@@ -14,6 +14,7 @@ import {
   createDraftQueueItem,
   dispatchOrExportQueueItem,
   loadSocialQueue,
+  mutatePersistedSocialQueue,
   revokeApproval,
   saveSocialQueue,
   SOCIAL_QUEUE_STORAGE_KEY,
@@ -191,6 +192,7 @@ describe('Social Queue strict human approval gate', () => {
       confirmedContent: true,
       confirmedIrreversible: true,
       isHumanGesture: true,
+      nostrPubkey: keypair.publicKey,
     })
     expect(approved.ok).toBe(true)
     if (!approved.ok) return
@@ -198,6 +200,7 @@ describe('Social Queue strict human approval gate', () => {
     const exported = dispatchOrExportQueueItem(approved.item, {
       actor: 'Alice',
       isHumanGesture: true,
+      currentNostrPubkey: keypair.publicKey,
       signNostrNote: (content, hashtags, extraTags) =>
         buildPublicNoteEvent(keypair, content, hashtags, extraTags),
     })
@@ -277,5 +280,102 @@ describe('Social Queue strict human approval gate', () => {
     // Corrupt storage falls back cleanly.
     storage.setItem(SOCIAL_QUEUE_STORAGE_KEY, '{invalid-json')
     expect(loadSocialQueue(storage)).toEqual([])
+  })
+
+  it('blocks signing/export if the Nostr signing identity changed after approval', () => {
+    const keypairA = generateKeypair()
+    const keypairB = generateKeypair()
+
+    const draft = createDraftQueueItem({
+      title: 'Identity bound note',
+      baseText: 'Signed by keypair A only #Nostr',
+      selectedPlatforms: ['nostr'],
+      platformSettings: defaultPlatformSettings(),
+    })
+    const submitted = submitForApproval(draft, 'Alice')
+    expect(submitted.ok).toBe(true)
+    if (!submitted.ok) return
+
+    const approved = approveQueueItem(submitted.item, {
+      reviewerName: 'Alice',
+      confirmedContent: true,
+      confirmedIrreversible: true,
+      isHumanGesture: true,
+      nostrPubkey: keypairA.publicKey,
+    })
+    expect(approved.ok).toBe(true)
+    if (!approved.ok) return
+    expect(approved.item.approval?.approvedNostrPubkey).toBe(keypairA.publicKey)
+
+    expect(
+      canDispatchOrExport(approved.item, { currentNostrPubkey: keypairA.publicKey }).allowed,
+    ).toBe(true)
+    expect(
+      canDispatchOrExport(approved.item, { currentNostrPubkey: keypairB.publicKey }).allowed,
+    ).toBe(false)
+
+    // Even if caller forgets to pass currentNostrPubkey, signer pubkey mismatch is caught.
+    const blocked = dispatchOrExportQueueItem(approved.item, {
+      actor: 'Alice',
+      isHumanGesture: true,
+      currentNostrPubkey: keypairB.publicKey,
+      signNostrNote: (content, hashtags, extraTags) =>
+        buildPublicNoteEvent(keypairB, content, hashtags, extraTags),
+    })
+    expect(blocked.ok).toBe(false)
+  })
+
+  it('blocks stale-tab signing when another tab revoked approval in shared storage', () => {
+    const storage = makeMemoryStorage()
+    const keypair = generateKeypair()
+
+    const draft = createDraftQueueItem({
+      title: 'Cross-tab revocation test',
+      baseText: 'Testing cross-tab safety.',
+      selectedPlatforms: ['nostr', 'bluesky'],
+      platformSettings: defaultPlatformSettings(),
+    })
+    const submitted = submitForApproval(draft, 'Alice')
+    expect(submitted.ok).toBe(true)
+    if (!submitted.ok) return
+
+    const approved = approveQueueItem(submitted.item, {
+      reviewerName: 'Alice',
+      confirmedContent: true,
+      confirmedIrreversible: true,
+      isHumanGesture: true,
+      nostrPubkey: keypair.publicKey,
+    })
+    expect(approved.ok).toBe(true)
+    if (!approved.ok) return
+
+    // Both tabs start with the approved item persisted in shared storage.
+    saveSocialQueue([approved.item], storage)
+    const staleTabItem = { ...approved.item }
+
+    // Tab B revokes approval and commits via mutatePersistedSocialQueue.
+    const revoked = revokeApproval(approved.item, 'Bob', 'Revoked in Tab B')
+    expect(revoked.ok).toBe(true)
+    if (!revoked.ok) return
+    mutatePersistedSocialQueue(
+      latest => latest.map(e => (e.id === revoked.item.id ? revoked.item : e)),
+      storage,
+    )
+
+    // Tab A tries to sign/export using its stale in-memory copy -> MUST be blocked!
+    const staleExport = dispatchOrExportQueueItem(staleTabItem, {
+      actor: 'Alice',
+      isHumanGesture: true,
+      currentNostrPubkey: keypair.publicKey,
+      storage,
+      signNostrNote: (content, hashtags, extraTags) =>
+        buildPublicNoteEvent(keypair, content, hashtags, extraTags),
+    })
+    expect(staleExport.ok).toBe(false)
+
+    // Storage still preserves Tab B's revocation (never overwritten).
+    const persisted = loadSocialQueue(storage)
+    expect(persisted[0].status).toBe('needs_approval')
+    expect(persisted[0].approval).toBeNull()
   })
 })

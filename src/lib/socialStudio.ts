@@ -77,6 +77,15 @@ export const PLATFORM_SPECS: Record<SocialPlatform, PlatformSpec> = {
 
 export const MASTODON_URL_LENGTH = 23
 export const LINKEDIN_FOLD_LIMIT = 210
+export const BLUESKY_MAX_BYTES = 3000
+
+const utf8Encoder = new TextEncoder()
+
+/** Exact UTF-8 byte length (required by Bluesky / AT Protocol's 3,000-byte post limit). */
+export function countUtf8Bytes(text: string): number {
+  if (!text) return 0
+  return utf8Encoder.encode(text).length
+}
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi
 const TRAILING_URL_PUNCTUATION = /[.,!?;:)\]}]+$/
@@ -248,22 +257,22 @@ export interface MastodonCountResult {
 }
 
 /**
- * Count Mastodon characters: body + content warning (spoiler text),
- * with every valid HTTP(S) URL counted as 23 characters per Mastodon's rules.
+ * Count Mastodon characters: body + content warning (spoiler text).
+ * Per Mastodon's StatusLengthValidator, valid HTTP(S) URLs are normalized to 23
+ * characters in the status body ONLY — Content Warning text is counted raw.
  */
 export function countMastodonChars(
   text: string,
   contentWarning = '',
 ): MastodonCountResult {
   const { normalized: normBody, urlCount: bodyUrls } = replaceUrlsForMastodonCount(text)
-  const { normalized: normCw, urlCount: cwUrls } = replaceUrlsForMastodonCount(contentWarning)
   const body = countGraphemes(normBody)
-  const cw = countGraphemes(normCw)
+  const cw = countGraphemes(contentWarning)
   return {
     total: body + cw,
     body,
     cw,
-    urlAdjusted: bodyUrls > 0 || cwUrls > 0,
+    urlAdjusted: bodyUrls > 0,
   }
 }
 
@@ -313,25 +322,71 @@ export interface ThreadSplitOptions {
   limit: number
   countFn?: (text: string) => number
   reservedPerPost?: number
+  /** Optional UTF-8 byte ceiling per final post (e.g. Bluesky's 3,000-byte lexicon limit). */
+  maxBytes?: number
   suffixStyle?: 'fraction' | 'none'
 }
 
+interface ParagraphToken {
+  text: string
+  atomicUrl: boolean
+}
+
+function isPureWhitespaceCluster(cluster: string): boolean {
+  return /^\s+$/u.test(cluster)
+}
+
+function isAtomicHttpUrl(token: string): boolean {
+  if (!/^https?:\/\//i.test(token)) return false
+  const cleaned = token.replace(TRAILING_URL_PUNCTUATION, '')
+  try {
+    const parsed = new URL(cleaned)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 /**
- * Split a long token (e.g., CJK paragraph without spaces or a long uninterrupted word)
- * along grapheme boundaries so each slice satisfies `countFn(slice) <= budget`.
+ * Segment a paragraph into grapheme clusters BEFORE finding whitespace boundaries,
+ * so combining marks attached to whitespace (e.g. space + combining acute) are never
+ * detached, and HTTP(S) URLs stay intact as atomic tokens.
+ */
+function tokenizeParagraphGraphemeSafe(paragraph: string): ParagraphToken[] {
+  const clusters = segmentGraphemes(paragraph)
+  const tokens: ParagraphToken[] = []
+  let current = ''
+
+  for (const cluster of clusters) {
+    if (isPureWhitespaceCluster(cluster)) {
+      if (current) {
+        tokens.push({ text: current, atomicUrl: isAtomicHttpUrl(current) })
+        current = ''
+      }
+      continue
+    }
+    current += cluster
+  }
+  if (current) {
+    tokens.push({ text: current, atomicUrl: isAtomicHttpUrl(current) })
+  }
+  return tokens
+}
+
+/**
+ * Split a long non-URL token (e.g., CJK text without spaces or an emoji run)
+ * along grapheme boundaries so each slice satisfies `fits(slice)`.
  */
 function hardSliceToken(
   token: string,
-  budget: number,
-  countFn: (text: string) => number,
+  fits: (text: string) => boolean,
 ): string[] {
-  if (budget <= 0) return [token]
   const clusters = segmentGraphemes(token)
   const out: string[] = []
   let current = ''
   for (const cluster of clusters) {
     const candidate = current + cluster
-    if (current && countFn(candidate) > budget) {
+    if (current && !fits(candidate)) {
       out.push(current)
       current = cluster
     } else {
@@ -344,40 +399,35 @@ function hardSliceToken(
 
 function splitParagraphToBudget(
   paragraph: string,
-  budget: number,
-  countFn: (text: string) => number,
+  fits: (text: string) => boolean,
 ): string[] {
   const trimmed = paragraph.trim()
   if (!trimmed) return []
-  if (countFn(trimmed) <= budget) return [trimmed]
+  if (fits(trimmed)) return [trimmed]
 
-  const words = trimmed.split(/(\s+)/).filter(part => part.length > 0)
+  const tokens = tokenizeParagraphGraphemeSafe(trimmed)
   const chunks: string[] = []
   let current = ''
 
-  for (const piece of words) {
-    if (/^\s+$/.test(piece)) {
-      if (current) current += ' '
-      continue
-    }
+  for (const token of tokens) {
+    const candidate = current ? `${current} ${token.text}` : token.text
 
-    const trimmedCurrent = current.trimEnd()
-    const candidate = trimmedCurrent ? `${trimmedCurrent} ${piece}` : piece
-
-    if (countFn(candidate) <= budget) {
+    if (fits(candidate)) {
       current = candidate
       continue
     }
 
-    if (trimmedCurrent) {
-      chunks.push(trimmedCurrent)
+    if (current) {
+      chunks.push(current)
       current = ''
     }
 
-    if (countFn(piece) <= budget) {
-      current = piece
+    if (fits(token.text) || token.atomicUrl) {
+      // Never chop an HTTP(S) URL into broken fragments; if it overflows on its own,
+      // keep it intact so post-split validation blocks approval honestly.
+      current = token.text
     } else {
-      const sliced = hardSliceToken(piece, budget, countFn)
+      const sliced = hardSliceToken(token.text, fits)
       for (let i = 0; i < sliced.length - 1; i += 1) {
         chunks.push(sliced[i])
       }
@@ -385,19 +435,17 @@ function splitParagraphToBudget(
     }
   }
 
-  const finalChunk = current.trimEnd()
-  if (finalChunk) chunks.push(finalChunk)
+  if (current) chunks.push(current)
   return chunks
 }
 
 function chunkBodyWithBudget(
   text: string,
-  budget: number,
-  countFn: (text: string) => number,
+  fits: (text: string) => boolean,
 ): string[] {
   const normalized = text.replace(/\r\n/g, '\n').trim()
   if (!normalized) return []
-  if (countFn(normalized) <= budget) return [normalized]
+  if (fits(normalized)) return [normalized]
 
   const paragraphs = normalized
     .split(/\n{2,}/)
@@ -409,7 +457,7 @@ function chunkBodyWithBudget(
 
   for (const para of paragraphs) {
     const candidate = current ? `${current}\n\n${para}` : para
-    if (countFn(candidate) <= budget) {
+    if (fits(candidate)) {
       current = candidate
       continue
     }
@@ -419,10 +467,10 @@ function chunkBodyWithBudget(
       current = ''
     }
 
-    if (countFn(para) <= budget) {
+    if (fits(para)) {
       current = para
     } else {
-      const parts = splitParagraphToBudget(para, budget, countFn)
+      const parts = splitParagraphToBudget(para, fits)
       for (let i = 0; i < parts.length - 1; i += 1) {
         chunks.push(parts[i])
       }
@@ -437,7 +485,7 @@ function chunkBodyWithBudget(
 /**
  * Automatically split long text into numbered thread posts (`1/N`, `2/N`, …).
  * Uses fixed-point convergence so suffix widths (e.g. `1/9` -> `10/10`) never push
- * any chunk over `limit - reservedPerPost`.
+ * any chunk over `limit - reservedPerPost` or `maxBytes`.
  */
 export function splitIntoThread(
   text: string,
@@ -445,16 +493,21 @@ export function splitIntoThread(
 ): string[] {
   const countFn = options.countFn ?? countGraphemes
   const reserved = Math.max(0, options.reservedPerPost ?? 0)
+  const maxBytes = options.maxBytes
   const suffixStyle = options.suffixStyle ?? 'fraction'
   const effectiveLimit = options.limit - reserved
   const cleaned = text.replace(/\r\n/g, '\n').trim()
 
+  const fitsFull = (candidate: string): boolean =>
+    countFn(candidate) <= effectiveLimit &&
+    (maxBytes === undefined || countUtf8Bytes(candidate) <= maxBytes)
+
   if (!cleaned) return []
   if (effectiveLimit <= 0) return [cleaned]
-  if (countFn(cleaned) <= effectiveLimit) return [cleaned]
+  if (fitsFull(cleaned)) return [cleaned]
 
   if (suffixStyle === 'none') {
-    return chunkBodyWithBudget(cleaned, effectiveLimit, countFn)
+    return chunkBodyWithBudget(cleaned, fitsFull)
   }
 
   // Estimate suffix length (" 9/9" = 4) and converge until every formatted part fits.
@@ -464,22 +517,35 @@ export function splitIntoThread(
   for (let pass = 0; pass < 6; pass += 1) {
     const maxSuffix = ` ${estimatedTotal}/${estimatedTotal}`
     const suffixWidth = countFn(maxSuffix)
+    const suffixBytes = countUtf8Bytes(maxSuffix)
     const bodyBudget = effectiveLimit - suffixWidth
-    if (bodyBudget <= 0) {
-      return chunkBodyWithBudget(cleaned, effectiveLimit, countFn)
+    const byteBudget = maxBytes !== undefined ? maxBytes - suffixBytes : undefined
+    if (bodyBudget <= 0 || (byteBudget !== undefined && byteBudget <= 0)) {
+      return chunkBodyWithBudget(cleaned, fitsFull)
     }
 
-    rawChunks = chunkBodyWithBudget(cleaned, bodyBudget, countFn)
+    const fitsBody = (candidate: string): boolean =>
+      countFn(candidate) <= bodyBudget &&
+      (byteBudget === undefined || countUtf8Bytes(candidate) <= byteBudget)
+
+    rawChunks = chunkBodyWithBudget(cleaned, fitsBody)
     if (rawChunks.length <= 1) {
       return [cleaned]
     }
 
     const actualTotal = rawChunks.length
-    const allFit = rawChunks.every(
-      (chunk, idx) =>
-        countFn(`${chunk} ${idx + 1}/${actualTotal}`) <= effectiveLimit,
+    const allFit = rawChunks.every((chunk, idx) =>
+      fitsFull(`${chunk} ${idx + 1}/${actualTotal}`),
     )
     if (allFit) {
+      return rawChunks.map(
+        (chunk, idx) => `${chunk} ${idx + 1}/${actualTotal}`,
+      )
+    }
+
+    // If an atomic token (e.g. an unbreakable URL) cannot fit even alone, stop looping.
+    const hasUnbreakableOverflow = rawChunks.some(chunk => !fitsBody(chunk))
+    if (hasUnbreakableOverflow && actualTotal <= estimatedTotal) {
       return rawChunks.map(
         (chunk, idx) => `${chunk} ${idx + 1}/${actualTotal}`,
       )
@@ -493,16 +559,21 @@ export function splitIntoThread(
   return rawChunks.map((chunk, idx) => `${chunk} ${idx + 1}/${finalTotal}`)
 }
 
-/** Cleanly trim text to fit strictly within `limit` (preserving whole words when possible). */
+/** Cleanly trim text to fit strictly within `limit` (and optional `maxBytes`), preserving grapheme clusters. */
 export function trimToLimit(
   text: string,
   limit: number,
   countFn: (s: string) => number = countGraphemes,
+  maxBytes?: number,
 ): string {
   const trimmed = text.trim()
+  const fits = (candidate: string): boolean =>
+    countFn(candidate) <= limit &&
+    (maxBytes === undefined || countUtf8Bytes(candidate) <= maxBytes)
+
   if (limit <= 0) return ''
-  if (countFn(trimmed) <= limit) return trimmed
-  if (limit === 1) return '…'
+  if (fits(trimmed)) return trimmed
+  if (limit === 1) return fits('…') ? '…' : ''
 
   const clusters = segmentGraphemes(trimmed)
   let lo = 0
@@ -510,7 +581,7 @@ export function trimToLimit(
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2)
     const candidate = `${clusters.slice(0, mid).join('').trimEnd()}…`
-    if (countFn(candidate) <= limit) {
+    if (fits(candidate)) {
       lo = mid
     } else {
       hi = mid - 1
@@ -518,12 +589,21 @@ export function trimToLimit(
   }
 
   let cut = clusters.slice(0, lo).join('').trimEnd()
-  const lastSpace = cut.lastIndexOf(' ')
-  if (lastSpace > Math.floor(cut.length * 0.6)) {
-    cut = cut.slice(0, lastSpace).trimEnd()
+  const cutClusters = segmentGraphemes(cut)
+  let lastWsIdx = -1
+  for (let i = cutClusters.length - 1; i >= 0; i -= 1) {
+    if (isPureWhitespaceCluster(cutClusters[i])) {
+      lastWsIdx = i
+      break
+    }
+  }
+  if (lastWsIdx > Math.floor(cutClusters.length * 0.6)) {
+    cut = cutClusters.slice(0, lastWsIdx).join('').trimEnd()
   }
   const result = `${cut}…`
-  return countFn(result) <= limit ? result : `${clusters.slice(0, Math.max(0, lo - 1)).join('')}…`
+  return fits(result)
+    ? result
+    : `${clusters.slice(0, Math.max(0, lo - 1)).join('')}…`
 }
 
 export interface LinkedInFoldAnalysis {
@@ -649,6 +729,9 @@ export interface PlatformAnalysis {
   hashtags: string[]
   urls: string[]
   issues: PlatformIssue[]
+  /** Exact UTF-8 byte count (enforced against maxBytes on Bluesky). */
+  utf8Bytes?: number
+  maxBytes?: number
   linkedinFold?: LinkedInFoldAnalysis
   mastodonMeta?: {
     cw: string
@@ -721,27 +804,52 @@ export function analyzePlatformPost(
           reservedPerPost: counts.cw,
           countFn: s => countMastodonChars(s, '').body,
         })
-        status = 'ok'
-        issues.push({
-          id: 'mastodon-thread-active',
-          severity: 'info',
-          message: `Auto-split into ${threadParts.length} Mastodon posts (each <= ${spec.limit} chars including CW).`,
-        })
+        const overflowingParts = threadParts.filter(
+          p => countMastodonChars(p, cw).total > spec.limit,
+        )
+        if (overflowingParts.length > 0) {
+          status = 'over-limit'
+          blocking = true
+          issues.push({
+            id: 'mastodon-unbreakable-overflow',
+            severity: 'error',
+            message: `Cannot auto-split cleanly: a link or token cannot fit intact within Mastodon's ${spec.limit}-char limit${counts.cw > 0 ? ` (${counts.cw}-char CW leaves ${Math.max(0, spec.limit - counts.cw)} chars)` : ''}.`,
+            ...(counts.cw > 0
+              ? { fixAction: 'shorten-cw' as const, fixLabel: 'Clear CW' }
+              : {}),
+          })
+        } else {
+          status = 'ok'
+          issues.push({
+            id: 'mastodon-thread-active',
+            severity: 'info',
+            message: `Auto-split into ${threadParts.length} Mastodon posts (each <= ${spec.limit} chars including CW).`,
+          })
+        }
       } else {
         const overBy = counts.total - spec.limit
         status = 'over-limit'
         blocking = true
-        const projectedParts = splitIntoThread(trimmed, {
+        const projected = splitIntoThread(trimmed, {
           limit: spec.limit,
           reservedPerPost: counts.cw,
           countFn: s => countMastodonChars(s, '').body,
-        }).length
+        })
+        const canSplitCleanly = projected.every(
+          p => countMastodonChars(p, cw).total <= spec.limit,
+        )
         issues.push({
           id: 'mastodon-over-limit',
           severity: 'error',
           message: `Exceeds Mastodon's 500-char limit by ${overBy} char${overBy === 1 ? '' : 's'}${counts.cw > 0 ? ` (includes ${counts.cw}-char CW)` : ''}.`,
-          fixAction: 'auto-split',
-          fixLabel: `Auto-Split (${projectedParts} posts)`,
+          ...(canSplitCleanly
+            ? {
+                fixAction: 'auto-split' as const,
+                fixLabel: `Auto-Split (${projected.length} posts)`,
+              }
+            : counts.cw > 0
+              ? { fixAction: 'shorten-cw' as const, fixLabel: 'Clear CW' }
+              : {}),
         })
       }
     } else if (remaining <= 40) {
@@ -780,10 +888,17 @@ export function analyzePlatformPost(
   }
 
   const count = countGraphemes(effectiveText)
+  const utf8Bytes = countUtf8Bytes(effectiveText)
+  const maxBytes = platform === 'bluesky' ? BLUESKY_MAX_BYTES : undefined
+  const bytesExceeded = maxBytes !== undefined && utf8Bytes > maxBytes
   const remaining = spec.limit - count
   let threadParts: string[] = trimmed ? [trimmed] : []
   let blocking = false
   let status: PlatformAnalysis['status'] = 'ok'
+
+  const partFits = (part: string): boolean =>
+    countGraphemes(part) <= spec.limit &&
+    (maxBytes === undefined || countUtf8Bytes(part) <= maxBytes)
 
   if (!trimmed) {
     status = 'empty'
@@ -793,19 +908,31 @@ export function analyzePlatformPost(
       severity: 'error',
       message: `${spec.label} post text is empty.`,
     })
-  } else if (count > spec.limit) {
+  } else if (count > spec.limit || bytesExceeded) {
     const overBy = count - spec.limit
     if (spec.supportsThreadSplit && settings.autoSplit) {
       threadParts = splitIntoThread(trimmed, {
         limit: spec.limit,
         countFn: countGraphemes,
+        maxBytes,
       })
-      status = 'ok'
-      issues.push({
-        id: `${platform}-thread-active`,
-        severity: 'info',
-        message: `Auto-split into ${threadParts.length} ${spec.label} posts (${spec.limit} ${spec.unit} max each).`,
-      })
+      const invalidPart = threadParts.find(part => !partFits(part))
+      if (invalidPart) {
+        status = 'over-limit'
+        blocking = true
+        issues.push({
+          id: `${platform}-unbreakable-overflow`,
+          severity: 'error',
+          message: `Cannot auto-split cleanly: a link or token exceeds ${spec.label}'s ${spec.limit}-${spec.unit.slice(0, -1)}${maxBytes ? ` / ${maxBytes}-byte` : ''} limit.`,
+        })
+      } else {
+        status = 'ok'
+        issues.push({
+          id: `${platform}-thread-active`,
+          severity: 'info',
+          message: `Auto-split into ${threadParts.length} ${spec.label} posts (${spec.limit} ${spec.unit}${maxBytes ? ` / ${maxBytes} bytes` : ''} max each).`,
+        })
+      }
     } else if (spec.limitKind === 'soft') {
       // Nostr soft limit: warns and offers optional thread split, does not hard-block.
       status = 'warning'
@@ -823,23 +950,39 @@ export function analyzePlatformPost(
     } else {
       status = 'over-limit'
       blocking = true
+      const reasonMsg =
+        bytesExceeded && count <= spec.limit
+          ? `Exceeds ${spec.label}'s ${maxBytes}-byte UTF-8 limit (${utf8Bytes} / ${maxBytes} bytes).`
+          : bytesExceeded
+            ? `Exceeds ${spec.label}'s ${spec.limit}-${spec.unit.slice(0, -1)} limit by ${overBy} and ${maxBytes}-byte UTF-8 limit (${utf8Bytes} bytes).`
+            : `Exceeds ${spec.label}'s ${spec.limit}-${spec.unit.slice(0, -1)} limit by ${overBy}.`
+
       if (spec.supportsThreadSplit) {
-        const projectedParts = splitIntoThread(trimmed, {
+        const projected = splitIntoThread(trimmed, {
           limit: spec.limit,
           countFn: countGraphemes,
-        }).length
+          maxBytes,
+        })
+        const canSplitCleanly = projected.every(partFits)
         issues.push({
           id: `${platform}-over-limit`,
           severity: 'error',
-          message: `Exceeds ${spec.label}'s ${spec.limit}-${spec.unit.slice(0, -1)} limit by ${overBy}.`,
-          fixAction: 'auto-split',
-          fixLabel: `Auto-Split (${projectedParts} posts)`,
+          message: reasonMsg,
+          ...(canSplitCleanly
+            ? {
+                fixAction: 'auto-split' as const,
+                fixLabel: `Auto-Split (${projected.length} posts)`,
+              }
+            : {
+                fixAction: 'trim' as const,
+                fixLabel: `Trim to ${spec.limit}`,
+              }),
         })
       } else {
         issues.push({
           id: `${platform}-over-limit`,
           severity: 'error',
-          message: `Exceeds ${spec.label}'s ${spec.limit}-character limit by ${overBy}.`,
+          message: reasonMsg,
           fixAction: 'trim',
           fixLabel: `Trim to ${spec.limit}`,
         })
@@ -886,6 +1029,7 @@ export function analyzePlatformPost(
     hashtags,
     urls,
     issues,
+    ...(maxBytes !== undefined ? { utf8Bytes, maxBytes } : {}),
     linkedinFold,
   }
 }

@@ -32,6 +32,8 @@ export interface HumanApprovalRecord {
   approvedBy: string
   approvedAt: string
   snapshotHash: string
+  /** Hex Nostr public key bound at approval time when Nostr is a target network. */
+  approvedNostrPubkey?: string
   confirmedContent: true
   confirmedIrreversible: true
   targetPlatforms: SocialPlatform[]
@@ -358,6 +360,8 @@ export interface HumanApprovalRequest {
   confirmedContent: boolean
   confirmedIrreversible: boolean
   isHumanGesture: boolean
+  /** Current PureBuzz Nostr hex pubkey; bound into approval when Nostr is targeted. */
+  nostrPubkey?: string
   scheduledFor?: string | null
   nowIso?: string
 }
@@ -433,6 +437,9 @@ export function approveQueueItem(
     approvedBy: request.reviewerName.trim(),
     approvedAt: nowIso,
     snapshotHash,
+    ...(candidate.selectedPlatforms.includes('nostr')
+      ? { approvedNostrPubkey: request.nostrPubkey ?? '' }
+      : {}),
     confirmedContent: true,
     confirmedIrreversible: true,
     targetPlatforms: [...candidate.selectedPlatforms],
@@ -505,8 +512,16 @@ export interface PublishGateCheck {
   reasons: string[]
 }
 
+export interface PublishGateOptions {
+  /** Current PureBuzz Nostr hex pubkey to verify against the approved signing key. */
+  currentNostrPubkey?: string
+}
+
 /** Verify whether an item is strictly cleared to export/sign/dispatch. */
-export function canDispatchOrExport(item: SocialQueueItem): PublishGateCheck {
+export function canDispatchOrExport(
+  item: SocialQueueItem,
+  options: PublishGateOptions = {},
+): PublishGateCheck {
   const reasons: string[] = []
 
   if (item.status !== 'approved_scheduled') {
@@ -525,6 +540,16 @@ export function canDispatchOrExport(item: SocialQueueItem): PublishGateCheck {
     if (item.approval.snapshotHash !== currentHash) {
       reasons.push(
         'Post content, targets, or schedule changed after approval. Re-approval is required.',
+      )
+    }
+    if (
+      item.selectedPlatforms.includes('nostr') &&
+      item.approval.approvedNostrPubkey !== undefined &&
+      options.currentNostrPubkey !== undefined &&
+      item.approval.approvedNostrPubkey !== options.currentNostrPubkey
+    ) {
+      reasons.push(
+        'Nostr signing identity changed after approval. Re-approval is required before signing.',
       )
     }
   }
@@ -549,6 +574,10 @@ export function canDispatchOrExport(item: SocialQueueItem): PublishGateCheck {
 export interface DispatchExportRequest {
   actor: string
   isHumanGesture: boolean
+  /** Current PureBuzz Nostr hex pubkey; verified against approval before signing. */
+  currentNostrPubkey?: string
+  /** Optional storage to re-check latest cross-tab persisted state before signing/exporting. */
+  storage?: Pick<Storage, 'getItem'>
   signNostrNote?: (
     content: string,
     hashtags?: string[],
@@ -559,7 +588,8 @@ export interface DispatchExportRequest {
 
 /**
  * Execute safe local signing & export bundle generation for an approved post.
- * NEVER bypasses the human approval gate, and NEVER fakes remote HTTP sends.
+ * NEVER bypasses the human approval gate, checks cross-tab persisted revocation when
+ * storage is supplied, verifies Nostr identity binding, and NEVER fakes remote HTTP sends.
  */
 export function dispatchOrExportQueueItem(
   item: SocialQueueItem,
@@ -572,7 +602,36 @@ export function dispatchOrExportQueueItem(
     }
   }
 
-  const gate = canDispatchOrExport(item)
+  // Re-check latest persisted revision when storage is provided so another tab's
+  // revocation, edit, or deletion cannot be bypassed by a stale in-memory item.
+  let authoritativeItem = item
+  if (request.storage) {
+    const persistedList = loadSocialQueue(request.storage)
+    const persisted = persistedList.find(entry => entry.id === item.id)
+    if (!persisted) {
+      return {
+        ok: false,
+        error: 'This post was deleted in another tab and can no longer be exported.',
+      }
+    }
+    if (
+      persisted.status !== item.status ||
+      persisted.updatedAt !== item.updatedAt ||
+      persisted.approval?.snapshotHash !== item.approval?.snapshotHash ||
+      persisted.approval?.approvedNostrPubkey !== item.approval?.approvedNostrPubkey
+    ) {
+      return {
+        ok: false,
+        error:
+          'Queue state changed in another tab (approval was revoked or post was modified). Reloaded latest status — re-verify before exporting.',
+      }
+    }
+    authoritativeItem = persisted
+  }
+
+  const gate = canDispatchOrExport(authoritativeItem, {
+    currentNostrPubkey: request.currentNostrPubkey,
+  })
   if (!gate.allowed) {
     return {
       ok: false,
@@ -583,12 +642,15 @@ export function dispatchOrExportQueueItem(
 
   const nowIso = request.nowIso ?? new Date().toISOString()
   const analyses = analyzeSelectedPlatforms(
-    item.selectedPlatforms,
-    item.baseText,
-    item.platformSettings,
+    authoritativeItem.selectedPlatforms,
+    authoritativeItem.baseText,
+    authoritativeItem.platformSettings,
   )
 
-  const deliveries: PlatformDeliveryRecord[] = analyses.map(analysis => {
+  const expectedNostrPubkey = authoritativeItem.approval?.approvedNostrPubkey
+  const deliveries: PlatformDeliveryRecord[] = []
+
+  for (const analysis of analyses) {
     if (analysis.platform === 'nostr') {
       if (request.signNostrNote) {
         const signedEvents: SignedEvent[] = []
@@ -606,37 +668,46 @@ export function dispatchOrExportQueueItem(
           }
           const signed = request.signNostrNote(part, analysis.hashtags, extraTags)
           if (signed) {
+            if (expectedNostrPubkey !== undefined && signed.pubkey !== expectedNostrPubkey) {
+              return {
+                ok: false,
+                error:
+                  'Nostr signing identity changed after approval. Re-approval is required before signing.',
+              }
+            }
             signedEvents.push(signed)
             if (!rootId) rootId = signed.id
             prevId = signed.id
           }
         }
         if (signedEvents.length === analysis.threadParts.length && signedEvents.length > 0) {
-          return {
+          deliveries.push({
             platform: 'nostr',
             deliveryStatus: 'signed_local_nostr',
             honestNotice: `Signed ${signedEvents.length} NIP-01 kind:1 event${signedEvents.length === 1 ? '' : 's'} locally with your PureBuzz Nostr identity. Export or copy JSON to broadcast via your public Nostr relay (not auto-sent externally).`,
             posts: analysis.threadParts,
             signedEvents,
-          }
+          })
+          continue
         }
       }
-      return {
+      deliveries.push({
         platform: 'nostr',
         deliveryStatus: 'exported_local_only',
         honestNotice:
           'PureBuzz Nostr signing key was not ready — exported unsigned copy locally (not broadcast externally).',
         posts: analysis.threadParts,
-      }
+      })
+      continue
     }
 
-    return {
+    deliveries.push({
       platform: analysis.platform,
       deliveryStatus: 'exported_local_only',
       honestNotice: `Exported copy-ready & JSON/Markdown bundle locally — ${analysis.spec.label} remote API credentials are not configured (no remote HTTP request was sent).`,
       posts: analysis.threadParts,
-    }
-  })
+    })
+  }
 
   const exportResult: ExportDispatchResult = {
     exportedAt: nowIso,
@@ -647,17 +718,17 @@ export function dispatchOrExportQueueItem(
   return {
     ok: true,
     item: {
-      ...item,
+      ...authoritativeItem,
       status: 'published_exported',
       updatedAt: nowIso,
       exportResult,
       history: [
-        ...item.history,
+        ...authoritativeItem.history,
         {
           at: nowIso,
           actor: exportResult.exportedBy,
           action: 'exported',
-          detail: `Prepared local publish/export bundle for ${item.selectedPlatforms.join(', ')}.`,
+          detail: `Prepared local publish/export bundle for ${authoritativeItem.selectedPlatforms.join(', ')}.`,
         },
       ],
     },
@@ -832,4 +903,22 @@ export function saveSocialQueue(
   } catch {
     // Ignore storage quota or restricted-mode errors gracefully.
   }
+}
+
+/**
+ * Reconcile a queue mutation against the latest persisted snapshot in storage
+ * so concurrent tabs cannot clobber each other's revocations or edits.
+ */
+export function mutatePersistedSocialQueue(
+  updater: (latest: SocialQueueItem[]) => SocialQueueItem[],
+  storage: Pick<Storage, 'getItem' | 'setItem'> | undefined = typeof window !== 'undefined'
+    ? window.localStorage
+    : undefined,
+): SocialQueueItem[] {
+  const latest = loadSocialQueue(storage)
+  const next = updater(latest)
+  if (next !== latest) {
+    saveSocialQueue(next, storage)
+  }
+  return next
 }
