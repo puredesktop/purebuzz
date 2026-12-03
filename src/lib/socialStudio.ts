@@ -337,14 +337,9 @@ function isPureWhitespaceCluster(cluster: string): boolean {
 }
 
 function isAtomicHttpUrl(token: string): boolean {
-  if (!/^https?:\/\//i.test(token)) return false
-  const cleaned = token.replace(TRAILING_URL_PUNCTUATION, '')
-  try {
-    const parsed = new URL(cleaned)
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-  } catch {
-    return false
-  }
+  // Use the exact same validated HTTP(S) extractor as preflight so wrapped links
+  // like "(https://example.org/...)" are protected as atomic tokens too.
+  return extractUrls(token).length > 0
 }
 
 /**

@@ -41,6 +41,7 @@ import {
   loadSocialQueue,
   mutatePersistedSocialQueue,
   SOCIAL_QUEUE_STORAGE_KEY,
+  type PersistedQueueMutationResult,
   type SocialQueueItem,
 } from './lib/socialQueue'
 
@@ -2049,9 +2050,10 @@ export function App(): ReactElement {
 
   const handleChangeSocialQueue = (
     updater: (current: SocialQueueItem[]) => SocialQueueItem[],
-  ): void => {
-    const next = mutatePersistedSocialQueue(updater)
-    setSocialQueue(next)
+  ): PersistedQueueMutationResult => {
+    const result = mutatePersistedSocialQueue(updater)
+    setSocialQueue(result.items)
+    return result
   }
 
   useEffect(() => {

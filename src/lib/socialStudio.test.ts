@@ -191,6 +191,18 @@ describe('Automatic thread splitting for Bluesky (300) and Mastodon (500)', () =
     expect(parts.some(p => p.includes(' \u0301'))).toBe(true)
   })
 
+  it('protects parenthesized long URLs from being chopped across Bluesky thread chunks', () => {
+    const defaults = defaultPlatformSettings()
+    const wrappedUrl = `(https://example.org/${'a'.repeat(305)})`
+    const analysis = analyzePlatformPost('bluesky', `See ${wrappedUrl}`, {
+      ...defaults.bluesky,
+      autoSplit: true,
+    })
+    expect(analysis.blocking).toBe(true)
+    expect(analysis.status).toBe('over-limit')
+    expect(analysis.threadParts.some(p => p.includes(wrappedUrl))).toBe(true)
+  })
+
   it('splits Mastodon posts accounting for Content Warning and 23-char URLs', () => {
     const cw = 'Announcement: PureBuzz Social Studio release notes'
     const cwLen = countMastodonChars('', cw).cw

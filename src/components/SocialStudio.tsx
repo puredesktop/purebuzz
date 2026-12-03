@@ -13,11 +13,13 @@ import {
   canDispatchOrExport,
   createDraftQueueItem,
   dispatchOrExportQueueItem,
+  loadSocialQueue,
   QUEUE_STATUS_LABELS,
   revokeApproval,
   submitForApproval,
   updateQueueItem,
   type MediaAttachmentNote,
+  type PersistedQueueMutationResult,
   type QueueStatus,
   type SocialQueueItem,
 } from '../lib/socialQueue'
@@ -1085,7 +1087,9 @@ export interface SocialStudioProps {
   /** Kept mounted but out of view while another workspace is open. */
   hidden?: boolean
   queue: SocialQueueItem[]
-  onChangeQueue: (updater: (current: SocialQueueItem[]) => SocialQueueItem[]) => void
+  onChangeQueue: (
+    updater: (current: SocialQueueItem[]) => SocialQueueItem[],
+  ) => PersistedQueueMutationResult
   displayName: string
   publicKey: string
   signPublicNote: (
@@ -1324,7 +1328,11 @@ export function SocialStudio({
     }
 
     const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null
-    const existing = editingId ? queue.find(i => i.id === editingId) : undefined
+    // Read authoritative latest revision from storage so a stale tab's save can never
+    // restore a cross-tab revoked approval back to approved_scheduled.
+    const latestQueue =
+      typeof window !== 'undefined' ? loadSocialQueue(window.localStorage) : queue
+    const existing = editingId ? latestQueue.find(i => i.id === editingId) : undefined
 
     let workingItem: SocialQueueItem
     if (existing && existing.status !== 'published_exported') {
@@ -1368,12 +1376,16 @@ export function SocialStudio({
       workingItem = submitted.item
     }
 
-    onChangeQueue(current => {
+    const saved = onChangeQueue(current => {
       const exists = current.some(i => i.id === workingItem.id)
       return exists
         ? current.map(i => (i.id === workingItem.id ? workingItem : i))
         : [workingItem, ...current]
     })
+    if (!saved.ok) {
+      setFeedback({ tone: 'err', text: saved.error })
+      return
+    }
     setEditingId(workingItem.id)
     setActiveBucket(workingItem.status)
 
@@ -1405,23 +1417,36 @@ export function SocialStudio({
       confirmedContent: boolean
       confirmedIrreversible: boolean
       isHumanGesture: boolean
+      expectedSnapshotHash: string
+      expectedNostrPubkey: string
     },
   ): string | null => {
+    if (opts.expectedNostrPubkey !== publicKey) {
+      return 'Nostr signing identity changed while the approval dialog was open. Please review and confirm again.'
+    }
     const result = approveQueueItem(item, {
       reviewerName: actorName,
       confirmedContent: opts.confirmedContent,
       confirmedIrreversible: opts.confirmedIrreversible,
       isHumanGesture: opts.isHumanGesture,
       nostrPubkey: publicKey,
+      expectedSnapshotHash: opts.expectedSnapshotHash,
+      storage: typeof window !== 'undefined' ? window.localStorage : undefined,
     })
     if (!result.ok) {
+      if (typeof window !== 'undefined') {
+        onChangeQueue(latest => latest)
+      }
       return result.reasons?.length
         ? `${result.error} ${result.reasons.join(' ')}`
         : result.error
     }
-    onChangeQueue(current =>
+    const saved = onChangeQueue(current =>
       current.map(entry => (entry.id === result.item.id ? result.item : entry)),
     )
+    if (!saved.ok) {
+      return saved.error
+    }
     setActiveBucket('approved_scheduled')
     setFeedback({
       tone: 'ok',
@@ -1449,9 +1474,13 @@ export function SocialStudio({
       setFeedback({ tone: 'err', text: result.error })
       return
     }
-    onChangeQueue(current =>
+    const saved = onChangeQueue(current =>
       current.map(entry => (entry.id === result.item.id ? result.item : entry)),
     )
+    if (!saved.ok) {
+      setFeedback({ tone: 'err', text: saved.error })
+      return
+    }
     setActiveBucket('published_exported')
     setExportingItemId(result.item.id)
     setFeedback({
@@ -1466,9 +1495,13 @@ export function SocialStudio({
       setFeedback({ tone: 'err', text: result.error })
       return
     }
-    onChangeQueue(current =>
+    const saved = onChangeQueue(current =>
       current.map(entry => (entry.id === result.item.id ? result.item : entry)),
     )
+    if (!saved.ok) {
+      setFeedback({ tone: 'err', text: saved.error })
+      return
+    }
     setActiveBucket('needs_approval')
     setFeedback({
       tone: 'info',
@@ -1477,7 +1510,13 @@ export function SocialStudio({
   }
 
   const handleDeleteItem = (item: SocialQueueItem): void => {
-    onChangeQueue(current => current.filter(entry => entry.id !== item.id))
+    const saved = onChangeQueue(current =>
+      current.filter(entry => entry.id !== item.id),
+    )
+    if (!saved.ok) {
+      setFeedback({ tone: 'err', text: saved.error })
+      return
+    }
     if (editingId === item.id) resetComposer()
     setFeedback({ tone: 'info', text: `Deleted "${item.title}".` })
   }
@@ -1494,7 +1533,11 @@ export function SocialStudio({
       },
       actorName,
     )
-    onChangeQueue(current => [copy, ...current])
+    const saved = onChangeQueue(current => [copy, ...current])
+    if (!saved.ok) {
+      setFeedback({ tone: 'err', text: saved.error })
+      return
+    }
     loadItemIntoComposer(copy)
     setActiveBucket('draft')
     setFeedback({ tone: 'ok', text: `Duplicated "${item.title}" as a new draft.` })
@@ -2061,9 +2104,13 @@ export function SocialStudio({
                                   setFeedback({ tone: 'err', text: res.error })
                                   return
                                 }
-                                onChangeQueue(curr =>
+                                const saved = onChangeQueue(curr =>
                                   curr.map(e => (e.id === item.id ? res.item : e)),
                                 )
+                                if (!saved.ok) {
+                                  setFeedback({ tone: 'err', text: saved.error })
+                                  return
+                                }
                                 setActiveBucket('needs_approval')
                                 setFeedback({
                                   tone: 'ok',

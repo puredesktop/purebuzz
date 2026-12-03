@@ -362,6 +362,10 @@ export interface HumanApprovalRequest {
   isHumanGesture: boolean
   /** Current PureBuzz Nostr hex pubkey; bound into approval when Nostr is targeted. */
   nostrPubkey?: string
+  /** Optional pinned snapshot hash that the reviewer actually saw in the approval modal. */
+  expectedSnapshotHash?: string
+  /** Optional storage to re-verify latest cross-tab item before committing approval. */
+  storage?: Pick<Storage, 'getItem'>
   scheduledFor?: string | null
   nowIso?: string
 }
@@ -383,10 +387,23 @@ export function approveQueueItem(
       error: 'Approval requires a direct human click gesture (automated approval is blocked).',
     }
   }
-  if (item.status !== 'needs_approval') {
+
+  let authoritativeItem = item
+  if (request.storage) {
+    const persisted = loadSocialQueue(request.storage).find(entry => entry.id === item.id)
+    if (!persisted) {
+      return {
+        ok: false,
+        error: 'This post was deleted in another tab and can no longer be approved.',
+      }
+    }
+    authoritativeItem = persisted
+  }
+
+  if (authoritativeItem.status !== 'needs_approval') {
     return {
       ok: false,
-      error: `Item must be in "Needs Approval" before it can be approved (current status: ${QUEUE_STATUS_LABELS[item.status]}).`,
+      error: `Item must be in "Needs Approval" before it can be approved (current status: ${QUEUE_STATUS_LABELS[authoritativeItem.status]}).`,
     }
   }
   if (!request.reviewerName.trim()) {
@@ -398,19 +415,31 @@ export function approveQueueItem(
       error: 'Both human review and irreversible-publish confirmations must be checked.',
     }
   }
-  if (item.selectedPlatforms.length === 0) {
+  if (authoritativeItem.selectedPlatforms.length === 0) {
     return { ok: false, error: 'At least one target network must be selected.' }
   }
 
   const nextSchedule =
     request.scheduledFor !== undefined
       ? normalizeScheduledFor(request.scheduledFor)
-      : item.scheduledFor
+      : authoritativeItem.scheduledFor
 
   const candidate: SocialQueueItem = {
-    ...item,
+    ...authoritativeItem,
     scheduledFor: nextSchedule,
     updatedAt: nowIso,
+  }
+
+  const snapshotHash = computePostSnapshotHash(candidate)
+  if (
+    request.expectedSnapshotHash !== undefined &&
+    request.expectedSnapshotHash !== snapshotHash
+  ) {
+    return {
+      ok: false,
+      error:
+        'Post content, targets, or schedule changed while the approval dialog was open. Please review the updated post and confirm again.',
+    }
   }
 
   const analyses = analyzeSelectedPlatforms(
@@ -431,7 +460,6 @@ export function approveQueueItem(
     (sum, a) => sum + a.threadParts.length,
     0,
   )
-  const snapshotHash = computePostSnapshotHash(candidate)
 
   const approval: HumanApprovalRecord = {
     approvedBy: request.reviewerName.trim(),
@@ -453,7 +481,7 @@ export function approveQueueItem(
       status: 'approved_scheduled',
       approval,
       history: [
-        ...item.history,
+        ...authoritativeItem.history,
         {
           at: nowIso,
           actor: approval.approvedBy,
@@ -896,29 +924,43 @@ export function saveSocialQueue(
   storage: Pick<Storage, 'setItem'> | undefined = typeof window !== 'undefined'
     ? window.localStorage
     : undefined,
-): void {
-  if (!storage) return
+): boolean {
+  if (!storage) return true
   try {
     storage.setItem(SOCIAL_QUEUE_STORAGE_KEY, JSON.stringify(items))
+    return true
   } catch {
-    // Ignore storage quota or restricted-mode errors gracefully.
+    return false
   }
 }
+
+export type PersistedQueueMutationResult =
+  | { ok: true; items: SocialQueueItem[] }
+  | { ok: false; items: SocialQueueItem[]; error: string }
 
 /**
  * Reconcile a queue mutation against the latest persisted snapshot in storage
  * so concurrent tabs cannot clobber each other's revocations or edits.
+ * Surfaces write failures honestly instead of reporting false success.
  */
 export function mutatePersistedSocialQueue(
   updater: (latest: SocialQueueItem[]) => SocialQueueItem[],
   storage: Pick<Storage, 'getItem' | 'setItem'> | undefined = typeof window !== 'undefined'
     ? window.localStorage
     : undefined,
-): SocialQueueItem[] {
+): PersistedQueueMutationResult {
   const latest = loadSocialQueue(storage)
   const next = updater(latest)
   if (next !== latest) {
-    saveSocialQueue(next, storage)
+    const saved = saveSocialQueue(next, storage)
+    if (!saved) {
+      return {
+        ok: false,
+        items: latest,
+        error:
+          'Could not save queue change to browser storage (quota exceeded or storage blocked).',
+      }
+    }
   }
-  return next
+  return { ok: true, items: next }
 }

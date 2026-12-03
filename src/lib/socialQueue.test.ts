@@ -314,15 +314,72 @@ describe('Social Queue strict human approval gate', () => {
       canDispatchOrExport(approved.item, { currentNostrPubkey: keypairB.publicKey }).allowed,
     ).toBe(false)
 
-    // Even if caller forgets to pass currentNostrPubkey, signer pubkey mismatch is caught.
-    const blocked = dispatchOrExportQueueItem(approved.item, {
+    // Even if caller omits currentNostrPubkey, the signed-event pubkey mismatch is caught.
+    const blockedWithoutPrecheck = dispatchOrExportQueueItem(approved.item, {
       actor: 'Alice',
       isHumanGesture: true,
-      currentNostrPubkey: keypairB.publicKey,
       signNostrNote: (content, hashtags, extraTags) =>
         buildPublicNoteEvent(keypairB, content, hashtags, extraTags),
     })
-    expect(blocked.ok).toBe(false)
+    expect(blockedWithoutPrecheck.ok).toBe(false)
+  })
+
+  it('rejects approval when persisted content changed after the review modal opened', () => {
+    const storage = makeMemoryStorage()
+    const draft = createDraftQueueItem({
+      title: 'Pinned review',
+      baseText: 'Original text reviewed in modal.',
+      selectedPlatforms: ['bluesky'],
+      platformSettings: defaultPlatformSettings(),
+    })
+    const submitted = submitForApproval(draft, 'Alice')
+    expect(submitted.ok).toBe(true)
+    if (!submitted.ok) return
+    saveSocialQueue([submitted.item], storage)
+
+    const reviewedHash = computePostSnapshotHash(submitted.item)
+
+    // Another tab edits the item before the reviewer clicks Approve.
+    const edited = updateQueueItem(
+      submitted.item,
+      { baseText: 'Changed by another tab while modal was open!' },
+      'Bob',
+    )
+    expect(edited.ok).toBe(true)
+    if (!edited.ok) return
+    saveSocialQueue([edited.item], storage)
+
+    const staleApprove = approveQueueItem(submitted.item, {
+      reviewerName: 'Alice',
+      confirmedContent: true,
+      confirmedIrreversible: true,
+      isHumanGesture: true,
+      expectedSnapshotHash: reviewedHash,
+      storage,
+    })
+    expect(staleApprove.ok).toBe(false)
+  })
+
+  it('surfaces storage write failures instead of reporting a successful revocation', () => {
+    const base = makeMemoryStorage()
+    const draft = createDraftQueueItem({
+      title: 'Quota failure test',
+      baseText: 'Testing persistence failure handling.',
+      selectedPlatforms: ['bluesky'],
+      platformSettings: defaultPlatformSettings(),
+    })
+    saveSocialQueue([draft], base)
+
+    const failingStorage: Pick<Storage, 'getItem' | 'setItem'> = {
+      getItem: key => base.getItem(key),
+      setItem: () => {
+        throw new Error('QuotaExceededError')
+      },
+    }
+
+    const res = mutatePersistedSocialQueue(() => [], failingStorage)
+    expect(res.ok).toBe(false)
+    expect(res.items).toHaveLength(1)
   })
 
   it('blocks stale-tab signing when another tab revoked approval in shared storage', () => {

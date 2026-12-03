@@ -6,6 +6,7 @@ import {
   buildExportBundleJson,
   buildExportBundleMarkdown,
   collectBlockingReasons,
+  computePostSnapshotHash,
   QUEUE_STATUS_LABELS,
   type SocialQueueItem,
 } from '../lib/socialQueue'
@@ -488,6 +489,8 @@ export interface ApprovalModalProps {
       confirmedContent: boolean
       confirmedIrreversible: boolean
       isHumanGesture: boolean
+      expectedSnapshotHash: string
+      expectedNostrPubkey: string
     },
   ) => string | null
 }
@@ -504,6 +507,17 @@ export function SocialApprovalModal({
   const [confirmedIrreversible, setConfirmedIrreversible] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const dialogRef = useDialogFocus()
+
+  const reviewedSnapshotHash = computePostSnapshotHash(item)
+  const reviewPin = `${item.id}:${reviewedSnapshotHash}:${publicKey}`
+
+  // Reset confirmations immediately if content, targets, schedule, or Nostr identity
+  // changes while the approval dialog is open (e.g. from another tab or key import).
+  useEffect(() => {
+    setConfirmedContent(false)
+    setConfirmedIrreversible(false)
+    setError(null)
+  }, [reviewPin])
 
   const analyses = analyzeSelectedPlatforms(
     item.selectedPlatforms,
@@ -528,6 +542,8 @@ export function SocialApprovalModal({
       confirmedContent,
       confirmedIrreversible,
       isHumanGesture: isPersonGesture(event),
+      expectedSnapshotHash: reviewedSnapshotHash,
+      expectedNostrPubkey: publicKey,
     })
     if (err) {
       setError(err)
