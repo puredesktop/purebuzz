@@ -20,6 +20,7 @@ import {
   buildDmOpenEvent,
   buildEditEvent,
   buildMessageEvent,
+  buildPublicNoteEvent,
   buildReactionEvent,
   buildReplyTags,
   mentionTags,
@@ -319,6 +320,12 @@ export interface BuzzChatState {
   exportIdentity: () => string | null
   /** Replace this device's identity with a pasted nsec/hex secret. */
   importIdentity: (input: string) => Promise<string | null>
+  /** Sign a local NIP-01 kind:1 public note preview/export event with this identity. Null until identity loads. */
+  signPublicNote?: (
+    content: string,
+    hashtags?: string[],
+    extraTags?: string[][],
+  ) => SignedEvent | null
 }
 
 /** How often a second copy looks at what has been read, in the whole app or anywhere else. */
@@ -1292,6 +1299,16 @@ export function useBuzzChat({ second = false, known = true }: { second?: boolean
     [keypair],
   )
 
+  const signPublicNote = useCallback(
+    (
+      content: string,
+      hashtags: string[] = [],
+      extraTags: string[][] = [],
+    ): SignedEvent | null =>
+      keypair ? buildPublicNoteEvent(keypair, content, hashtags, extraTags) : null,
+    [keypair],
+  )
+
   const importIdentity = useCallback(
     async (input: string): Promise<string | null> => {
       const secretHex = parseSecret(input)
@@ -1610,5 +1627,6 @@ export function useBuzzChat({ second = false, known = true }: { second?: boolean
     openDm,
     exportIdentity,
     importIdentity,
+    signPublicNote,
   }
 }

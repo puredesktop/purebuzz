@@ -33,6 +33,7 @@ function hexToBytes(hex: string): Uint8Array {
  * - channel state is published by the relay as NIP-29 kind:39000 metadata
  */
 
+export const KIND_PUBLIC_NOTE = 1
 export const KIND_AUTH = 22242
 export const KIND_STREAM_MESSAGE = 9
 export const KIND_CREATE_GROUP = 9007
@@ -116,6 +117,28 @@ export function buildMessageEvent(
     [['h', channelId], ...extraTags],
     text,
   )
+}
+
+/**
+ * NIP-01 kind:1 public short text note for outward Nostr publishing.
+ * Adds lowercase deduplicated ["t", tag] entries for hashtags and optional
+ * extra tags (such as NIP-10 thread references).
+ */
+export function buildPublicNoteEvent(
+  keypair: BuzzKeypair,
+  content: string,
+  hashtags: string[] = [],
+  extraTags: string[][] = [],
+): SignedEvent {
+  const seen = new Set<string>()
+  const tTags: string[][] = []
+  for (const raw of hashtags) {
+    const cleaned = raw.replace(/^#+/, '').trim().toLowerCase()
+    if (!cleaned || seen.has(cleaned)) continue
+    seen.add(cleaned)
+    tTags.push(['t', cleaned])
+  }
+  return sign(keypair, KIND_PUBLIC_NOTE, [...tTags, ...extraTags], content)
 }
 
 /** NIP-92 imeta tag for an uploaded attachment. */
