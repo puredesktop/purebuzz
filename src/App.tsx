@@ -36,6 +36,128 @@ import { replaceShortcodes, searchEmoji } from './lib/emoji'
 import { formatFileSize } from './lib/attachmentMetadata'
 import { channelRefs, dmRefs, messageRefs, personRefs, withOpen } from './lib/agentRefs'
 import { isPersonGesture } from '@purescience/platform-ui/release/gesture'
+import { SocialStudio } from './components/SocialStudio'
+import {
+  loadSocialQueue,
+  mutatePersistedSocialQueue,
+  SOCIAL_QUEUE_STORAGE_KEY,
+  type PersistedQueueMutationResult,
+  type SocialQueueItem,
+} from './lib/socialQueue'
+
+type WorkspaceView = 'chat' | 'social-studio'
+
+function initialWorkspaceView(): WorkspaceView {
+  if (typeof window === 'undefined') return 'chat'
+  const params = new URLSearchParams(window.location.search)
+  if (
+    params.get('view') === 'social-studio' ||
+    window.location.hash === '#social-studio'
+  ) {
+    return 'social-studio'
+  }
+  return 'chat'
+}
+
+/*
+ * The workspace switch: a fixed-height strip (38px desk, 44px touch) so
+ * switching never moves the content below it. The active tab is marked by
+ * a square 2px inset rule and the sheet colour, never by weight or border
+ * changes, so labels don't reflow when the selection moves.
+ */
+const WorkspaceNav = styled.nav`
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  height: 38px;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  padding: 0 14px;
+  background: var(--n-panel);
+  border-bottom: 1px solid var(--n-line);
+  font-family: ${theme.sans};
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+
+  @media (max-width: 768px) {
+    height: 44px;
+    padding: 0 8px;
+  }
+
+  @media (max-width: 480px) {
+    padding: 0;
+  }
+`
+
+const WorkspaceTab = styled.button<{ $active: boolean }>`
+  position: relative;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 0;
+  background: ${({ $active }) => ($active ? 'var(--n-sheet)' : 'transparent')};
+  box-shadow: ${({ $active }) =>
+    $active ? 'inset 0 -2px 0 var(--p-text)' : 'none'};
+  color: ${({ $active }) => ($active ? 'var(--n-ink)' : 'var(--n-soft)')};
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--n-ink);
+    background: ${({ $active }) => ($active ? 'var(--n-sheet)' : 'var(--n-hover)')};
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--p-text);
+    outline-offset: -2px;
+  }
+
+  @media (max-width: 480px) {
+    flex: 1 1 0;
+    padding: 0 10px;
+  }
+`
+
+const WorkspaceTabCount = styled.span<{ $tone: 'warn' | 'idle' }>`
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  border-radius: 0;
+  border: 1px solid
+    ${({ $tone }) =>
+      $tone === 'warn' ? 'var(--p-needs-you-line)' : 'var(--n-line)'};
+  background: ${({ $tone }) =>
+    $tone === 'warn' ? 'var(--p-needs-you-paper)' : 'var(--n-sheet)'};
+  color: ${({ $tone }) =>
+    $tone === 'warn' ? 'var(--p-needs-you-text)' : 'var(--n-soft)'};
+`
+
+const WORKSPACE_ORDER: WorkspaceView[] = ['chat', 'social-studio']
 
 /**
  * Option B in the flesh: a native PureDesktop surface over a Buzz relay.
@@ -1919,6 +2041,39 @@ export function App(): ReactElement {
     query: string
     found: BuzzMessage[]
   } | null>(null)
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(() =>
+    initialWorkspaceView(),
+  )
+  const [socialQueue, setSocialQueue] = useState<SocialQueueItem[]>(() =>
+    loadSocialQueue(),
+  )
+
+  const handleChangeSocialQueue = (
+    updater: (current: SocialQueueItem[]) => SocialQueueItem[],
+  ): PersistedQueueMutationResult => {
+    const result = mutatePersistedSocialQueue(updater)
+    setSocialQueue(result.items)
+    return result
+  }
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key === null || event.key === SOCIAL_QUEUE_STORAGE_KEY) {
+        setSocialQueue(loadSocialQueue())
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+
+  const pendingApprovals = socialQueue.filter(
+    item => item.status === 'needs_approval',
+  ).length
+  const totalUnreadChat = Object.values(chat.unread).reduce(
+    (sum, n) => sum + (n > 0 ? n : 0),
+    0,
+  )
 
   const activeChannel = chat.channels.find(
     channel => channel.id === chat.activeChannelId,
@@ -2279,6 +2434,78 @@ export function App(): ReactElement {
   return (
     <AppFrame {...(copy.compact ? { 'data-compact-room': '' } : undefined)}>
       {copy.compact ? <CompactBuzz chat={chat} /> : null}
+      {!copy.compact && (
+        <WorkspaceNav
+          role="tablist"
+          aria-label="PureBuzz workspaces"
+          onKeyDown={event => {
+            if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+            event.preventDefault()
+            const index = WORKSPACE_ORDER.indexOf(workspaceView)
+            const step = event.key === 'ArrowRight' ? 1 : -1
+            const next =
+              WORKSPACE_ORDER[
+                (index + step + WORKSPACE_ORDER.length) % WORKSPACE_ORDER.length
+              ]
+            setWorkspaceView(next)
+            event.currentTarget
+              .querySelector<HTMLButtonElement>(`[data-workspace-tab="${next}"]`)
+              ?.focus()
+          }}
+        >
+          <WorkspaceTab
+            type="button"
+            role="tab"
+            id="purebuzz-workspace-tab-chat"
+            aria-selected={workspaceView === 'chat'}
+            tabIndex={workspaceView === 'chat' ? 0 : -1}
+            $active={workspaceView === 'chat'}
+            data-workspace-tab="chat"
+            onClick={() => setWorkspaceView('chat')}
+          >
+            <span>Team Chat</span>
+            {totalUnreadChat > 0 && (
+              <WorkspaceTabCount
+                $tone="idle"
+                aria-label={`${totalUnreadChat} unread`}
+              >
+                {totalUnreadChat > 99 ? '99+' : totalUnreadChat}
+              </WorkspaceTabCount>
+            )}
+          </WorkspaceTab>
+          <WorkspaceTab
+            type="button"
+            role="tab"
+            id="purebuzz-workspace-tab-social-studio"
+            aria-selected={workspaceView === 'social-studio'}
+            tabIndex={workspaceView === 'social-studio' ? 0 : -1}
+            $active={workspaceView === 'social-studio'}
+            data-workspace-tab="social-studio"
+            onClick={() => setWorkspaceView('social-studio')}
+          >
+            <span>Social Studio</span>
+            {pendingApprovals > 0 && (
+              <WorkspaceTabCount $tone="warn">
+                {pendingApprovals} pending
+              </WorkspaceTabCount>
+            )}
+          </WorkspaceTab>
+        </WorkspaceNav>
+      )}
+      {/* Social Studio stays mounted while Team Chat is open, so an
+          unsaved draft, the chosen queue bucket and the scroll position
+          survive switching workspaces. */}
+      {!copy.compact && (
+        <SocialStudio
+          hidden={workspaceView !== 'social-studio'}
+          queue={socialQueue}
+          onChangeQueue={handleChangeSocialQueue}
+          displayName={chat.displayName}
+          publicKey={chat.publicKey}
+          signPublicNote={chat.signPublicNote ?? (() => null)}
+        />
+      )}
+      {(copy.compact || workspaceView !== 'social-studio') && (
       <Layout {...(copy.compact ? { 'data-compact': 'hide' } : undefined)}>
         <Sidebar>
           <SideTop>
@@ -3579,6 +3806,7 @@ export function App(): ReactElement {
           />
         )}
       </Layout>
+      )}
     </AppFrame>
   )
 }
